@@ -38,7 +38,7 @@ No checksums are used (W).
 | `bbb` (bits 3–5) | Box number in a chain, 0–7 |
 | `ggg` (bits 0–2) | Model: `000` Unitor8, `001` AMT8, `010` MT4 (in replies) |
 
-- `00` targets the first unit. The panel sends `00` everywhere except the mode commands.
+- `00` targets the first unit. The panel sends `box << 3` for the unit being edited everywhere except the mode commands.
 - `7F` targets all units.
 - Chained units are addressed as `box << 3`: `08`, `10`, … `38` (W, P).
 - Read the model with `box & 07`, because the other bits may be set (P).
@@ -109,6 +109,20 @@ The firmware version comes back as ASCII digits, and the reply's box byte identi
 
 **MT4 (T):** send the scan and version request back to back with no delay, or the MT4 doesn't answer.
 
+### How the prefPane scans (P)
+
+The prefPane's `U8_VersionScanner` is a state machine driven by a 0.4 s timer. Each wait state times out after 2 seconds. For each box from 0 to 7:
+
+1. It sends the scan `03 00 7F`. The scan request is always addressed to all units, even though the scanner sets a box number on it.
+2. It waits for a scan reply (`04`) with the ROM bit set (`04 00 40`). It doesn't check the reply's box number.
+3. It sends `0B 00 [box << 3]` and waits for the version reply.
+4. It sends `0B 00 [40 | box << 3]` and waits for the boot ROM version reply.
+5. It moves on to the next box after the ROM version reply, or after any timeout.
+
+- **Replies:** each version reply is stored under the box number read from the reply's box byte (`(byte >> 3) & 7`), not the box that was asked. The ROM bit tells the EEPROM and ROM versions apart.
+- **No answer:** a box that doesn't answer is reported as not found, and the scan carries on with the next box. The scan always covers all 8 boxes.
+- **Afterwards:** the units found fill a chain selector. Every page (patches, setups and the Global LED settings) is read and written for the box selected there.
+
 ### How emagic's software scans (X)
 
 1. It sends `03 00 7F` once.
@@ -120,6 +134,23 @@ The firmware version comes back as ASCII digits, and the reply's box byte identi
 - Unitor8 firmware **older than** 1.0.6 can't edit the Computer, Patch or Click setup. The software reads the three version digits as a decimal number and checks Unitor8 units (model `0`) for a value below `106`. It only shows a warning and doesn't disable the pages. The panel disables its Computer and Patch tabs instead.
 - With a Unitor8 running exactly 1.0.6 in a chain of more than one unit, the units must be switched on in order, from the computer to the end of the chain. (The warning says "1.0.6 or older", but older units already get the first warning.)
 - If no unit answers, the user is asked to press "Panic/Patch" on the first unit and retry.
+
+### How the panel scans
+
+1. It sends `0F 00 7F`, `03 00 7F` and `0B 00 00` back to back, and waits 1 second for the first unit's version reply. The MT4 needs the scan and the version request without a delay.
+2. Unless the first unit is an MT4, which can't be chained, it sends `0B 00 [box << 3]` to boxes 1–7 one at a time. It waits 500 ms for each box and keeps every box that answers.
+3. The boot ROM version isn't requested.
+4. It listens on every input port of the interface, not only the selected one (the prefPane also attaches to all sources). The macOS driver shows a chain as one device with 8 ports per unit, and a chained unit's replies arrive on its own ports (T, two AMT8s: unit 2's version reply arrives on port 9 and unit 1's on port 1, whichever port the requests are sent on).
+
+### Chained units
+
+According to the AMT8/Unitor8 manual, up to eight Unitor8/AMT8 units can be chained on one computer port.
+- **Ports:** they are numbered on from unit to unit: unit 1 has ports 1–8, unit 2 has ports 9–16, and so on.
+- **Settings:** each unit has its own settings. emagic's editor shows a column per unit in the Patch Mode Setup.
+- **Patches:** in patch mode, "the equal numbered input ports for each of these Unitor8 units are merged". A patch therefore routes 8 inputs to the outputs of every unit, and emagic's editor shows an 8 × 16 matrix for two units, 8 × 24 for three, and so on. (T, two AMT8s: a patch routing In 1 to every output sends In 1 out of the outputs of both units.)
+- **Requests and replies (T, two AMT8s):** a request reaches the unit named by its box byte whichever port it is sent on (the scan finds both units when sent on port 1 or port 9). Each unit replies on its own first port (unit 1 on port 1, unit 2 on port 9), whichever port the request came on. The panel therefore listens on every port of the interface.
+- **Modes (T, two AMT8s):** Set Patch Mode (`10 00 7F 40`) switches every unit of the chain at once. Set Computer Mode followed by a version request to each box brings every unit back to answering requests.
+- **Routing per unit:** each unit stores the routing of its own 8 outputs, read and written with `12`/`11` addressed to its box.
 
 ---
 
@@ -345,7 +376,7 @@ F0 00 20 31 64 0D 00 [box] [a] [b] [record × 4] F7
 | **Computer** | The computer controls routing. Incoming MIDI, including program changes, is forwarded to the computer. The computer mode filters apply. |
 | **Patch** | Standalone. Routing comes from the active patch, and program changes on the configured input and channel switch patches. The patch mode filters apply. MIDI from the computer isn't passed to the outputs. On entering patch mode the AMT8 sends all notes off, reset controllers and pitch bend centre on every channel. |
 
-- **Replies in patch mode (T, AMT8):** after `10 00 7F 40` the unit sends nothing to the computer, so routing (`12`) and settings (`14`) requests get no answer. Set Computer Mode (`0F`) alone doesn't change this. The unit only answers again after a version request (`0B 00 00`), which the panel sends right after `0F`. The macOS driver also sends `0B` to each unit when it starts.
+- **Replies in patch mode (T, AMT8):** after `10 00 7F 40` the unit sends nothing to the computer, so routing (`12`) and settings (`14`) requests get no answer. Set Computer Mode (`0F`) alone doesn't change this. The unit only answers again after a version request (`0B 00 [box]`). The panel sends one to every unit of the chain right after `0F`. The macOS driver also sends `0B` to each unit when it starts.
 - **Reading the mode:** no message for this is known.
 - **MT4:** its front panel can't enter patch mode, so SysEx is the only way.
 - **Unitor8/AMT8:** the front panel can also switch modes.

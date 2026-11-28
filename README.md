@@ -3,8 +3,8 @@
 This is a Web MIDI based interface to configure the old emagic MIDI interfaces (Unitor8, AMT8 and MT4). These are very capable MIDI interfaces still supported by Apple, but the software to configure them
 has been unsupported for a long time (and it's very challenging to run on modern hardware). This is my attempt to provide the configuration functionality in a way that will hopefully keep working longer,
 as it's based on the Web MIDI API standard. It allows you to configure the patches and their routing matrix, computer and patch mode filters, patch change configuration and global device settings. It has
-been tested with AMT8 and MT4 interfaces, but should also work with Unitor8 interfaces. The only missing features are the Unitor8 specific configurations (synchronisation and click input settings). This
-project was coded with Claude as a learning experiment.
+been tested with AMT8 and MT4 interfaces, but should also work with Unitor8 interfaces. Chains of up to eight Unitor8/AMT8 units are detected, and each unit can be edited. The only missing features are
+the Unitor8 specific configurations (synchronisation and click input settings). This project was coded with the help of Claude as a learning experiment.
 
 You can use it directly at this link: [https://urtzurd.github.io/emagic-Unitor-Family-Control-Panel/](https://urtzurd.github.io/emagic-Unitor-Family-Control-Panel/)
 
@@ -30,3 +30,4 @@ Safari and iOS browsers are unsupported, as Apple decided not to implement the W
   - The MIDI port dropdowns could show a different port from the one in use after connecting or disconnecting MIDI devices.
   - If reading the settings failed, sending could overwrite the unit's message filters or program change settings with defaults.
   - The Computer and Patch tabs are disabled on Unitor8 firmware older than 1.0.6, which can't edit those settings.
+- 28/Nov/2026: Added support for chained Unitor8/AMT8 units. The scan finds every unit in the chain (up to eight), and a unit selector picks the unit edited by the Patches, Computer, Patch and Global tabs.

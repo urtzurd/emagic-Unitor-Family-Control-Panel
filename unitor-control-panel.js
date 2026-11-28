@@ -1,10 +1,12 @@
 let midiAccess = null;
 let selectedOutputPort = null;
 let selectedInputPort = null;
+let listenedInputPorts = []; // The input ports the panel listens on (see listenToInterfaceInputs)
 let deviceDetected = false;
 let animationInProgress = false;
 let messageListeners = []; // Chain of message listeners
-let detectedDeviceInfo = null; // Store device type and firmware info
+let chainUnits = []; // Every unit found by the scan, in box order: { box, deviceType, deviceTypeByte, version, versionNumber }
+let detectedDeviceInfo = null; // The unit being edited (one of chainUnits, the first unit unless another is selected)
 let currentPatch = 1; // Currently selected patch (1-64)
 let patchData = {}; // Store routing data for all patches
 let clipboardBuffer = null; // Buffer for copy/paste operations
@@ -25,11 +27,42 @@ const statusMessage = document.getElementById('statusMessage');
 // Constants
 const RESPONSE_TIMEOUT_MS = 1000; // 1 second timeout for message responses
 
+// Chained units (Unitor8/AMT8): up to 8 units on one computer port, numbered 0-7 from the computer.
+// A message reaches one unit through the box byte, which holds the box number in bits 3-5 (box << 3)
+const MAX_CHAIN_UNITS = 8;
+// Time to wait for each chained unit (boxes 1-7) to answer the version request during the scan
+const CHAIN_SCAN_TIMEOUT_MS = 500;
+// The 8 MIDI ports of each unit are numbered on from the previous unit's (unit 2 has ports 9-16)
+const PORTS_PER_UNIT = 8;
+
 // Set Computer Mode, to all chained units (7F)
 const SET_COMPUTER_MODE_MSG = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x0F, 0x00, 0x7F, 0xF7];
-// Version request to the first unit. Besides identifying the unit, it makes a unit that has been in
-// Patch Mode answer requests again (tested on the AMT8, see sendSetComputerMode)
-const VERSION_REQUEST_MSG = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x0B, 0x00, 0x00, 0xF7];
+
+// Box byte addressing a unit: the box number in bits 3-5
+function boxByte(box) {
+    return (box & 0x07) << 3;
+}
+
+// Box byte of the unit being edited
+function unitBoxByte() {
+    return boxByte(detectedDeviceInfo ? detectedDeviceInfo.box : 0);
+}
+
+// Whether a received box byte comes from the given box. Replies may also carry the model (bits 0-2)
+// and ROM mode (bit 6) bits, so only the box number bits are compared
+function isFromBox(receivedBoxByte, box) {
+    return ((receivedBoxByte >> 3) & 0x07) === box;
+}
+
+// Version request to a unit: F0 00 20 31 64 0B 00 [box << 3] F7
+// Besides identifying the unit, it makes a unit that has been in Patch Mode answer requests again
+// (tested on the AMT8, see sendSetComputerMode)
+function versionRequestMsg(box) {
+    return [0xF0, 0x00, 0x20, 0x31, 0x64, 0x0B, 0x00, boxByte(box), 0xF7];
+}
+
+// Version request to the first unit
+const VERSION_REQUEST_MSG = versionRequestMsg(0);
 
 // Master MIDI message handler that chains to all registered listeners
 function masterMessageHandler(event) {
@@ -47,7 +80,7 @@ function debugMessageHandler(event) {
     const data = Array.from(event.data);
     // Only log SysEx messages (start with 0xF0)
     if (data[0] === 0xF0) {
-        logDebug('received', data);
+        logDebug('received', data, event.target && event.target.name);
     }
 }
 
@@ -76,11 +109,11 @@ function getTimestamp() {
         '.' + now.getMilliseconds().toString().padStart(3, '0');
 }
 
-function logDebug(direction, data) {
+function logDebug(direction, data, portName) {
     const timestamp = getTimestamp();
     const directionLabel = direction === 'sent' ? '→ SENT:' : '← RECV:';
     const hexData = toHexString(data);
-    console.log(`[${timestamp}] ${directionLabel} ${hexData}`);
+    console.log(`[${timestamp}] ${directionLabel} ${hexData}${portName ? ` (${portName})` : ''}`);
 }
 
 function logInfo(message) {
@@ -146,6 +179,34 @@ function fillPortSelect(select, ports, selectedPort, label) {
     return true;
 }
 
+// Whether an input port belongs to the same interface as the selected input port
+// The macOS driver shows a chain as one device with 8 ports per unit, and each unit's replies come
+// back on its own ports (unit 2 replies on one of ports 9-16), not on the port the panel sends to.
+// Like the prefPane (which attaches to all sources), the panel listens on every input port of the
+// interface. The ports of one interface share the manufacturer name.
+function isInterfaceInput(port) {
+    if (!selectedInputPort) return false;
+    if (port.id === selectedInputPort.id) return true;
+    return !!selectedInputPort.manufacturer && port.manufacturer === selectedInputPort.manufacturer;
+}
+
+// Listen on the selected input port and the other input ports of its interface
+function listenToInterfaceInputs() {
+    const ports = midiAccess
+        ? Array.from(midiAccess.inputs.values()).filter(port => port.state !== 'disconnected' && isInterfaceInput(port))
+        : [];
+    const changed = ports.length !== listenedInputPorts.length ||
+        ports.some(port => !listenedInputPorts.some(listened => listened.id === port.id));
+
+    listenedInputPorts.forEach(port => { port.onmidimessage = null; });
+    listenedInputPorts = ports;
+    // Setting onmidimessage also opens the port
+    listenedInputPorts.forEach(port => { port.onmidimessage = masterMessageHandler; });
+    if (changed && listenedInputPorts.length > 1) {
+        logInfo(`Listening on ${listenedInputPorts.length} input ports: ${listenedInputPorts.map(port => port.name).join(', ')}`);
+    }
+}
+
 // Update the device dropdown lists
 function updateDeviceList() {
     const outputs = Array.from(midiAccess.outputs.values());
@@ -160,10 +221,11 @@ function updateDeviceList() {
     }
     if (!fillPortSelect(inputSelect, inputs, selectedInputPort, 'input')) {
         logInfo(`Input device no longer available: ${selectedInputPort.name}`);
-        selectedInputPort.onmidimessage = null;
         selectedInputPort = null;
         deviceDetected = false;
     }
+    // Ports of the interface may have been added or removed
+    listenToInterfaceInputs();
 
     // Update scan button state
     updateScanButtonState();
@@ -233,11 +295,6 @@ outputSelect.addEventListener('change', async (e) => {
 
 // Handle input device selection
 inputSelect.addEventListener('change', async (e) => {
-    // Remove master handler from previous input if any
-    if (selectedInputPort) {
-        selectedInputPort.onmidimessage = null;
-    }
-
     if (e.target.value === '') {
         selectedInputPort = null;
         logInfo('Input device deselected');
@@ -245,10 +302,6 @@ inputSelect.addEventListener('change', async (e) => {
         selectedInputPort = midiAccess.inputs.get(e.target.value);
 
         logInfo(`Input device selected: ${selectedInputPort.name} (manufacturer: ${selectedInputPort.manufacturer || 'Unknown'}, id: ${selectedInputPort.id})`);
-
-        // Set master message handler using onmidimessage property to ensure
-        // the port is properly opened and ready to receive messages
-        selectedInputPort.onmidimessage = masterMessageHandler;
 
         // Debug: log state/connection changes for this port
         selectedInputPort.addEventListener('statechange', handlePortStateChange);
@@ -260,6 +313,9 @@ inputSelect.addEventListener('change', async (e) => {
             logInfo(`Failed to open input port: ${error.message}`);
         }
     }
+    // Listen on the selected port and the other ports of its interface (chained units reply on their own ports).
+    // Setting onmidimessage opens the ports and makes them ready to receive messages
+    listenToInterfaceInputs();
     deviceDetected = false; // Reset detection state when device changes
     updateScanButtonState();
 });
@@ -297,13 +353,25 @@ function firmwareVersionNumber(bytes) {
 // (emagic's software warns about it after a scan; the AMT8 and MT4 aren't affected)
 const UNITOR8_MIN_SETUP_VERSION = 106;
 
+function isOldUnitor8(unit) {
+    return unit.deviceType === 'Unitor8' && unit.versionNumber < UNITOR8_MIN_SETUP_VERSION;
+}
+
+// Whether the unit being edited can edit its Computer and Patch setup
 function supportsModeSetups() {
-    return !(detectedDeviceInfo &&
-        detectedDeviceInfo.deviceType === 'Unitor8' &&
-        detectedDeviceInfo.versionNumber < UNITOR8_MIN_SETUP_VERSION);
+    return !(detectedDeviceInfo && isOldUnitor8(detectedDeviceInfo));
 }
 
 const OLD_UNITOR8_MESSAGE = "Unitor8 firmware older than 1.0.6 can't edit the Computer and Patch setup. This firmware can't be updated over MIDI: the EPROM chip has to be replaced with a newer version.";
+
+// emagic's software warns about a Unitor8 running exactly 1.0.6 in a chain of more than one unit
+const UNITOR8_CHAIN_POWER_ON_VERSION = 106;
+const CHAIN_POWER_ON_MESSAGE = "A Unitor8 with firmware 1.0.6 is in the chain: switch the units on in order, from the unit connected to the computer to the end of the chain.";
+
+// Name of a unit for the user, numbered from 1 like emagic's software (box 0 is unit 1)
+function unitLabel(unit) {
+    return `Unit ${unit.box + 1}: ${unit.deviceType} ${unit.version}`;
+}
 
 // Check if response matches expected pattern
 function isUnitor8ScanResponse(data) {
@@ -319,11 +387,14 @@ function isUnitor8ScanResponse(data) {
     return true;
 }
 
-// Check if response is firmware version and extract device type
-function checkFirmwareVersionResponse(data) {
-    // Expected pattern: F0 00 20 31 64 7B 00 XX [ASCII bytes] F7
-    // XX is the box ID byte 0rbbbggg: r = ROM mode, bbb = box number in a chain,
-    // ggg = model (000 = Unitor8, 001 = AMT8, 010 = MT4)
+// Model from the model bits (0-2) of a box byte
+const DEVICE_TYPES = { 0x00: 'Unitor8', 0x01: 'AMT8', 0x02: 'MT4' };
+
+// Parse a version reply: F0 00 20 31 64 7B 00 [box byte] [ASCII digits] F7
+// The box byte is 0rbbbggg: r = ROM (boot) mode, bbb = box number in a chain,
+// ggg = model (000 = Unitor8, 001 = AMT8, 010 = MT4)
+// Returns null if the message isn't a version reply
+function parseVersionResponse(data) {
     if (data.length < 9) return null;
     if (data[0] !== 0xF0) return null;
     if (data[1] !== 0x00 || data[2] !== 0x20 || data[3] !== 0x31) return null;
@@ -331,27 +402,59 @@ function checkFirmwareVersionResponse(data) {
     if (data[6] !== 0x00) return null;
     if (data[data.length - 1] !== 0xF7) return null;
 
-    // Only the model bits identify the device type
     const deviceTypeByte = data[7] & 0x07;
-    let deviceType = 'Unknown';
-
-    if (deviceTypeByte === 0x00) {
-        deviceType = 'Unitor8';
-    } else if (deviceTypeByte === 0x01) {
-        deviceType = 'AMT8';
-    } else if (deviceTypeByte === 0x02) {
-        deviceType = 'MT4';
-    }
+    const versionBytes = data.slice(8, data.length - 1);
 
     return {
-        isValid: true,
-        deviceType: deviceType,
-        deviceTypeByte: deviceTypeByte
+        box: (data[7] >> 3) & 0x07,
+        romMode: (data[7] & 0x40) !== 0,
+        deviceType: DEVICE_TYPES[deviceTypeByte] || 'Unknown',
+        deviceTypeByte: deviceTypeByte,
+        version: parseFirmwareVersion(versionBytes),
+        versionNumber: firmwareVersionNumber(versionBytes)
     };
 }
 
-// Request firmware version with 1s timeout
-// Scan for Unitor8/AMT8 or MT4
+// Send messages back to back and wait for a reply
+// match(data) returns a result for the expected reply, or null for any other message.
+// Resolves with the first result, or null if nothing matches within the timeout
+function sendAndWaitForReply(messages, match, timeoutMs) {
+    return new Promise(resolve => {
+        const handler = (event) => {
+            const result = match(Array.from(event.data));
+            if (result) {
+                clearTimeout(timeout);
+                removeMessageListener(handler);
+                resolve(result);
+            }
+        };
+
+        const timeout = setTimeout(() => {
+            removeMessageListener(handler);
+            resolve(null);
+        }, timeoutMs);
+
+        addMessageListener(handler);
+
+        messages.forEach(msg => {
+            logDebug('sent', msg);
+            selectedOutputPort.send(msg);
+        });
+    });
+}
+
+// The EEPROM (normal mode) version reply of the given box
+function versionReplyFromBox(box) {
+    return data => {
+        const reply = parseVersionResponse(data);
+        return reply && reply.box === box && !reply.romMode ? reply : null;
+    };
+}
+
+// Scan for the Unitor8/AMT8 or MT4, and for the units chained to a Unitor8/AMT8
+// Like emagic's software and the Unitor 8-64 prefPane, the scan sends the scan message (03) to all
+// units once, then a version request (0B) to each box from 0 to 7, and keeps every box that answers.
+// The version reply's box byte gives each unit's box number and model
 async function scanDevice() {
     scanButton.disabled = true;
 
@@ -361,14 +464,15 @@ async function scanDevice() {
     });
 
     const scanMessage = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x03, 0x00, 0x7F, 0xF7];
-    const firmwareRequestMsg = VERSION_REQUEST_MSG;
+
+    // Logs the scan reply, which comes from the first unit (its box byte is always 40)
+    const scanReplyLogger = (event) => {
+        if (isUnitor8ScanResponse(Array.from(event.data))) {
+            logInfo('Unitor8/AMT8 scan response detected');
+        }
+    };
 
     try {
-        // Send both messages immediately without delay
-        // MT4 requires both messages to be sent without delay
-        let firmwareInfo = null;
-        let responseReceived = false;
-
         if (!selectedInputPort || !selectedOutputPort) {
             throw new Error('No input/output port available');
         }
@@ -379,85 +483,83 @@ async function scanDevice() {
         await ensurePortOpen(selectedOutputPort, 'Output');
         await ensurePortOpen(selectedInputPort, 'Input');
 
-        const responsePromise = new Promise((resolve, reject) => {
-            const timeout = setTimeout(() => {
-                removeMessageListener(scanHandler);
-                if (!responseReceived) {
-                    reject(new Error('No response received from device'));
+        addMessageListener(scanReplyLogger);
+
+        // First unit (box 0)
+        // Start in Computer Mode: the units may be in Patch Mode (set from the front panel, by a driver
+        // that doesn't send Set Computer Mode such as the Windows one, or by a previous session).
+        // In Patch Mode a unit doesn't answer, and the version request makes it answer again.
+        // emagic's update files start with the same two messages.
+        // The MT4 requires the scan and version request to be sent back to back, without delay
+        logInfo('Sending Set Computer Mode, scan message and version request to the first unit');
+        const firstUnit = await sendAndWaitForReply(
+            [SET_COMPUTER_MODE_MSG, scanMessage, VERSION_REQUEST_MSG],
+            versionReplyFromBox(0),
+            RESPONSE_TIMEOUT_MS);
+
+        if (!firstUnit) {
+            throw new Error('No response received from device');
+        }
+
+        // The rest of the panel only supports the known models
+        if (firstUnit.deviceType === 'Unknown') {
+            throw new Error(`Unsupported device model (ID byte 0x${firstUnit.deviceTypeByte.toString(16).padStart(2, '0')})`);
+        }
+
+        logInfo(`Device detected: ${firstUnit.deviceType} with firmware version ${firstUnit.version}`);
+        const units = [firstUnit];
+
+        // Chained units (boxes 1-7). The MT4 can't be chained.
+        // Every box is asked, even after one that doesn't answer, like the original software
+        if (firstUnit.deviceType !== 'MT4') {
+            for (let box = 1; box < MAX_CHAIN_UNITS; box++) {
+                showStatus(`Detected ${firstUnit.deviceType} with firmware version ${firstUnit.version}<br>Looking for chained units (unit ${box + 1} of ${MAX_CHAIN_UNITS})...`, 'info');
+                logInfo(`Sending version request to box ${box}`);
+
+                const unit = await sendAndWaitForReply([versionRequestMsg(box)], versionReplyFromBox(box),
+                    CHAIN_SCAN_TIMEOUT_MS);
+
+                if (!unit) {
+                    logInfo(`No unit found at box ${box}`);
+                } else if (unit.deviceType === 'Unknown') {
+                    logInfo(`Ignoring box ${box}: unsupported model (ID byte 0x${unit.deviceTypeByte.toString(16).padStart(2, '0')})`);
+                } else {
+                    logInfo(`Chained unit detected at box ${box}: ${unit.deviceType} with firmware version ${unit.version}`);
+                    units.push(unit);
                 }
-            }, RESPONSE_TIMEOUT_MS);
-
-            const scanHandler = (event) => {
-                const data = Array.from(event.data);
-
-                // Check for Unitor8/AMT8 scan response
-                if (isUnitor8ScanResponse(data)) {
-                    logInfo('Unitor8/AMT8 scan response detected');
-                }
-
-                // Check for firmware version response (works for all device types)
-                const firmwareCheck = checkFirmwareVersionResponse(data);
-                if (firmwareCheck && firmwareCheck.isValid) {
-                    responseReceived = true;
-                    clearTimeout(timeout);
-                    removeMessageListener(scanHandler);
-
-                    // The rest of the panel only supports the known models
-                    if (firmwareCheck.deviceType === 'Unknown') {
-                        reject(new Error(`Unsupported device model (ID byte 0x${data[7].toString(16).padStart(2, '0')})`));
-                        return;
-                    }
-
-                    // Extract firmware version bytes (between byte 8 and F7)
-                    const versionBytes = data.slice(8, data.length - 1);
-                    const version = parseFirmwareVersion(versionBytes);
-
-                    logInfo(`Device detected: ${firmwareCheck.deviceType} with firmware version ${version}`);
-
-                    resolve({
-                        version: version,
-                        deviceType: firmwareCheck.deviceType,
-                        deviceTypeByte: firmwareCheck.deviceTypeByte,
-                        versionNumber: firmwareVersionNumber(versionBytes)
-                    });
-                }
-            };
-
-            // Add scan handler to listener chain
-            addMessageListener(scanHandler);
-
-            // Start in Computer Mode: the unit may be in Patch Mode (set from the front panel, by a driver
-            // that doesn't send Set Computer Mode such as the Windows one, or by a previous session).
-            // In Patch Mode the unit doesn't answer, and the version request below makes it answer again.
-            // emagic's update files start with the same two messages
-            logInfo('Sending Set Computer Mode');
-            logDebug('sent', SET_COMPUTER_MODE_MSG);
-            selectedOutputPort.send(SET_COMPUTER_MODE_MSG);
-
-            // Send both messages immediately
-            // MT4 requires both messages to be sent without delay
-            logInfo('Sending initial scan message');
-            logDebug('sent', scanMessage);
-            selectedOutputPort.send(scanMessage);
-            logInfo('Sending firmware request message');
-            logDebug('sent', firmwareRequestMsg);
-            selectedOutputPort.send(firmwareRequestMsg);
-        });
-
-        firmwareInfo = await responsePromise;
+            }
+        }
 
         // Device successfully detected - disable scan, enable next
+        chainUnits = units;
+        detectedDeviceInfo = units[0]; // The first unit is edited until another one is selected
         deviceDetected = true;
-        detectedDeviceInfo = firmwareInfo; // Store for later use
         updateScanButtonState();
 
-        showStatus(`Successfully detected ${firmwareInfo.deviceType} with firmware version ${firmwareInfo.version}` +
-            (supportsModeSetups() ? '' : `<br>${OLD_UNITOR8_MESSAGE}`), 'success');
+        const warnings = [];
+        if (units.some(isOldUnitor8)) {
+            warnings.push(OLD_UNITOR8_MESSAGE);
+        }
+        if (units.length > 1 && units.some(unit =>
+            unit.deviceType === 'Unitor8' && unit.versionNumber === UNITOR8_CHAIN_POWER_ON_VERSION)) {
+            warnings.push(CHAIN_POWER_ON_MESSAGE);
+        }
+
+        // The first unit, then the number of chained units found after it (the MT4 can't be chained),
+        // followed by the list of chained units
+        const detected = [`Successfully detected ${firstUnit.deviceType} with firmware version ${firstUnit.version}`];
+        if (firstUnit.deviceType !== 'MT4') {
+            const chained = units.slice(1);
+            detected.push(`Chained units detected: ${chained.length}`, ...chained.map(unitLabel));
+        }
+        showStatus([...detected, ...warnings].join('<br>'), 'success');
 
     } catch (error) {
         showStatus(`Error: ${error.message}`, 'error');
         logInfo(`Scan error: ${error.message}`);
     } finally {
+        removeMessageListener(scanReplyLogger);
+
         // Re-enable button and remove disabled styling (only if device not detected)
         // If device was detected, updateScanButtonState handles the transition
         if (!deviceDetected) {
@@ -490,16 +592,25 @@ function showPatchesPanel() {
     const logo = document.querySelector('#detectionPanel h1 svg').cloneNode(true);
     header.innerHTML = '';
     header.appendChild(logo);
-    const titleText = document.createTextNode(detectedDeviceInfo.deviceType + ' Control Panel');
-    header.appendChild(titleText);
+    const title = chainUnits.length > 1
+        ? `Unitor Chain Control Panel (${chainUnits.length} units)`
+        : detectedDeviceInfo.deviceType + ' Control Panel';
+    header.appendChild(document.createTextNode(title));
+
+    // With several units, a selector picks the unit edited by every tab
+    unitSelect.innerHTML = '';
+    chainUnits.forEach((unit, index) => {
+        const option = document.createElement('option');
+        option.value = index;
+        option.textContent = `${unit.box + 1}: ${unit.deviceType} ${unit.version}`;
+        unitSelect.appendChild(option);
+    });
+    unitSelect.value = chainUnits.indexOf(detectedDeviceInfo);
+    unitSelectWrapper.hidden = chainUnits.length < 2;
 
     // Generate patch list, matrix, message filters and patch change options based on device
     generatePatchList();
-    generateRoutingMatrix();
-    setupComputerAndPatchTabs();
-
-    // The MT4 has no LED brightness setting
-    document.getElementById('ledBrightnessSection').style.display = supportsLedBrightness() ? '' : 'none';
+    generateUnitViews();
 
     // The scan sets Computer Mode
     operatingMode = 'computer';
@@ -546,13 +657,54 @@ function generatePatchList() {
     }
 
     // Initialize all patches with empty routing
+    clearPatchData();
+
+    // Request first patch data
+    currentPatch = 1;
+    requestPatchData(1);
+}
+
+// Forget the routing read from the unit (each unit holds its own patches)
+function clearPatchData() {
     for (let i = 1; i <= 32; i++) {
         patchData[i] = {};
     }
-
-    // Request first patch data
-    requestPatchData(1);
 }
+
+// Build the views that depend on the unit being edited: the routing matrix (its output numbers),
+// the message filters and patch change options (its model) and the LED brightness (not on the MT4)
+function generateUnitViews() {
+    generateRoutingMatrix();
+    setupComputerAndPatchTabs();
+
+    // The MT4 has no LED brightness setting
+    document.getElementById('ledBrightnessSection').style.display = supportsLedBrightness() ? '' : 'none';
+}
+
+// Chained unit selector
+const unitSelect = document.getElementById('unitSelect');
+const unitSelectWrapper = document.getElementById('unitSelectWrapper');
+
+// Every tab edits the selected unit, so its data is read again from that unit.
+// The selected patch stays selected, and the copy/paste buffer is kept, so a routing can be
+// copied from one unit to another
+unitSelect.addEventListener('change', () => {
+    detectedDeviceInfo = chainUnits[parseInt(unitSelect.value, 10)];
+    logInfo(`Editing ${unitLabel(detectedDeviceInfo)} (box ${detectedDeviceInfo.box})`);
+
+    clearPatchData();
+    generateUnitViews();
+
+    // In Patch Mode the units don't answer, and the Patches tab is disabled
+    if (operatingMode !== 'patch') {
+        requestPatchData(currentPatch);
+    }
+
+    // Re-open the active tab to read its settings from the new unit. A tab the new unit can't
+    // edit (the setup tabs of an old Unitor8) falls back to the Global tab
+    const activeTab = document.querySelector('.tab.active');
+    (activeTab.disabled ? document.querySelector('.tab[data-tab="global"]') : activeTab).click();
+});
 
 // Generate routing matrix based on device type
 function generateRoutingMatrix() {
@@ -572,13 +724,14 @@ function generateRoutingMatrix() {
         numOutputs = 8;
     }
 
-    // Output labels
+    // Output labels, with the port numbers of the chain (unit 2 has Out 9-16)
+    const firstPort = detectedDeviceInfo.box * PORTS_PER_UNIT;
     const outputLabels = document.createElement('div');
     outputLabels.className = 'output-labels';
     for (let o = 1; o <= numOutputs; o++) {
         const label = document.createElement('div');
         label.className = 'output-label';
-        label.textContent = `Out ${o}`;
+        label.textContent = `Out ${firstPort + o}`;
         outputLabels.appendChild(label);
     }
     matrixContainer.appendChild(outputLabels);
@@ -592,9 +745,14 @@ function generateRoutingMatrix() {
         row.className = 'matrix-row';
 
         // Input label
+        // In Patch Mode, the inputs with the same number on every chained unit are merged,
+        // so a patch routes 8 inputs to the outputs of every unit
         const label = document.createElement('div');
         label.className = 'matrix-label';
         label.textContent = `In ${i}`;
+        if (chainUnits.length > 1) {
+            label.title = `In ${i} of every unit: in Patch Mode, the inputs with the same number on the chained units are merged`;
+        }
         row.appendChild(label);
 
         // Checkboxes for each output
@@ -630,11 +788,12 @@ async function requestPatchData(patchNumber) {
     await ensurePortOpen(selectedOutputPort, 'Output');
     await ensurePortOpen(selectedInputPort, 'Input');
 
-    // Request Patch SysEx message: F0 00 20 31 64 12 00 00 [patch-1] F7
+    // Request Patch SysEx message: F0 00 20 31 64 12 00 [box] [patch-1] F7
     // Patch number is 0-indexed in the message (0x00 to 0x1F for patches 1-32)
-    const requestPatchMsg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x12, 0x00, 0x00, patchNumber - 1, 0xF7];
+    const unit = detectedDeviceInfo;
+    const requestPatchMsg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x12, 0x00, unitBoxByte(), patchNumber - 1, 0xF7];
 
-    logInfo(`Requesting patch ${patchNumber}`);
+    logInfo(`Requesting patch ${patchNumber} from box ${unit.box}`);
     logDebug('sent', requestPatchMsg);
 
     // Until the routing of the selected patch arrives, the matrix still shows the previous patch,
@@ -647,13 +806,13 @@ async function requestPatchData(patchNumber) {
 
         // Check if this is a patch response
         const patchResponse = parsePatchResponse(data);
-        if (patchResponse && patchResponse.patchNumber === patchNumber) {
+        if (patchResponse && patchResponse.patchNumber === patchNumber && patchResponse.box === unit.box) {
             // Remove this handler after receiving response
             removeMessageListener(patchHandler);
 
-            // Another patch was selected while waiting: its own request updates the matrix
-            if (patchNumber !== currentPatch) {
-                logInfo(`Ignoring patch ${patchNumber} data - patch ${currentPatch} is now selected`);
+            // Another patch or unit was selected while waiting: its own request updates the matrix
+            if (patchNumber !== currentPatch || unit !== detectedDeviceInfo) {
+                logInfo(`Ignoring patch ${patchNumber} data of box ${unit.box} - another patch or unit is now selected`);
                 return;
             }
 
@@ -679,7 +838,7 @@ async function requestPatchData(patchNumber) {
 
 // Parse patch response message
 function parsePatchResponse(data) {
-    // Expected pattern: F0 00 20 31 64 7A 00 00 [patch-num] 00 [routing-data...] F7
+    // Expected pattern: F0 00 20 31 64 7A 00 [box] [patch-num] 00 [routing-data...] F7
     // Example: F0 00 20 31 64 7A 00 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 F7
     // Patch number is at byte 8 (0-indexed: 0x00-0x1F for patches 1-32)
     // Routing data starts at byte 10 (after the 0x00 separator)
@@ -703,9 +862,10 @@ function parsePatchResponse(data) {
         logInfo('Not a patch response (expected 0x7A)');
         return null;
     }
-    if (data[6] !== 0x00 || data[7] !== 0x00) return null;
+    if (data[6] !== 0x00) return null;
     if (data[data.length - 1] !== 0xF7) return null;
 
+    const box = (data[7] >> 3) & 0x07;
     const patchNumber = data[8] + 1; // Convert from 0-indexed to 1-indexed
 
     logInfo('Patch response detected for patch ' + patchNumber);
@@ -722,6 +882,7 @@ function parsePatchResponse(data) {
     logInfo('Parsed routing: ' + JSON.stringify(routing));
 
     return {
+        box: box,
         patchNumber: patchNumber,
         routing: routing
     };
@@ -900,8 +1061,8 @@ function buildRoutingBytes(patchNumber) {
     return routingBytes;
 }
 
-// Send current patch routing to the device
-// SysEx: F0 00 20 31 64 11 00 00 [patch-1] 00 [routingBytes...] F7
+// Send current patch routing to the unit being edited
+// SysEx: F0 00 20 31 64 11 00 [box] [patch-1] 00 [routingBytes...] F7
 async function sendPatchToDevice(patchNumber) {
     if (!selectedOutputPort || !selectedInputPort) {
         logInfo('Cannot send patch - no MIDI ports selected');
@@ -914,14 +1075,14 @@ async function sendPatchToDevice(patchNumber) {
         return;
     }
 
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x11, 0x00, 0x00,
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x11, 0x00, unitBoxByte(),
         patchNumber - 1, 0x00].concat(routingBytes).concat([0xF7]);
 
     // Make sure both ports are open before sending
     await ensurePortOpen(selectedOutputPort, 'Output');
     await ensurePortOpen(selectedInputPort, 'Input');
 
-    logInfo('Sending patch ' + patchNumber + ' to device');
+    logInfo(`Sending patch ${patchNumber} to box ${detectedDeviceInfo.box}`);
     logDebug('sent', msg);
     selectedOutputPort.send(msg);
 }
@@ -933,7 +1094,7 @@ sendBtn.addEventListener('click', () => {
 });
 
 // LED brightness (Global tab)
-// SysEx: F0 00 20 31 64 13 00 00 00 [led] 00 [brightness-hi] [brightness-lo] F7
+// SysEx: F0 00 20 31 64 13 00 [box] 00 [led] 00 [brightness-hi] [brightness-lo] F7
 const LED_SELECT_BYTE = { io: 0x07, rs: 0x08 };
 
 // Brightness level (0-8) as the two-byte value expected by the device
@@ -956,7 +1117,7 @@ async function sendLedBrightness(ledType, level) {
     }
 
     const [brightnessHi, brightnessLo] = LED_BRIGHTNESS_BYTES[level];
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, 0x00, 0x00,
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, unitBoxByte(), 0x00,
         LED_SELECT_BYTE[ledType], 0x00, brightnessHi, brightnessLo, 0xF7];
 
     // Make sure the output port is open before sending
@@ -1011,8 +1172,8 @@ function supportsLedBrightness() {
     return detectedDeviceInfo && detectedDeviceInfo.deviceType !== 'MT4';
 }
 
-// Request the Global Setup block and show the LED brightness on the sliders
-// SysEx: F0 00 20 31 64 14 00 00 00 00 1F F7
+// Request the Global Setup block of the unit being edited and show the LED brightness on the sliders
+// SysEx: F0 00 20 31 64 14 00 [box] 00 00 1F F7
 // Skipped in Patch Mode, where the unit doesn't answer: the sliders keep the last values read
 async function requestGlobalConfig() {
     if (!supportsLedBrightness()) return;
@@ -1027,22 +1188,28 @@ async function requestGlobalConfig() {
         return;
     }
 
+    const unit = detectedDeviceInfo;
     const block = GLOBAL_SETUP_BLOCK;
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x14, 0x00, 0x00, block[0], block[1],
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x14, 0x00, unitBoxByte(), block[0], block[1],
         GLOBAL_SETUP_COUNT_MINUS_ONE, 0xF7];
 
     // Make sure both ports are open before we send/expect a response
     await ensurePortOpen(selectedOutputPort, 'Output');
     await ensurePortOpen(selectedInputPort, 'Input');
 
-    logInfo('Requesting global config');
+    logInfo(`Requesting global config from box ${unit.box}`);
     logDebug('sent', msg);
 
     const ledOffset = ledType => 11 + (LED_SELECT_BYTE[ledType] - block[1]) * 2;
 
     const globalHandler = (event) => {
         const data = Array.from(event.data);
-        if (!isConfigBlockResponse(data, block, ledOffset('rs') + 3, GLOBAL_SETUP_COUNT_MINUS_ONE)) return;
+        if (!isConfigBlockResponse(data, block, ledOffset('rs') + 3, GLOBAL_SETUP_COUNT_MINUS_ONE, unit.box)) return;
+
+        removeMessageListener(globalHandler);
+
+        // Another unit was selected while waiting
+        if (unit !== detectedDeviceInfo) return;
 
         const ioLevel = parseLedBrightness(data[ledOffset('io')], data[ledOffset('io') + 1]);
         const rsLevel = parseLedBrightness(data[ledOffset('rs')], data[ledOffset('rs') + 1]);
@@ -1050,8 +1217,6 @@ async function requestGlobalConfig() {
 
         setBrightnessSlider('ioLedBrightness', 'ioLedBrightnessValue', ioLevel);
         setBrightnessSlider('rsLedBrightness', 'rsLedBrightnessValue', rsLevel);
-
-        removeMessageListener(globalHandler);
     };
 
     addMessageListener(globalHandler);
@@ -1293,9 +1458,9 @@ function updateTabAvailability() {
 // SysEx: F0 00 20 31 64 0F 00 7F F7 (7F = all units)
 // In Patch Mode the unit stops sending anything to the computer, and Set Computer Mode alone doesn't
 // re-enable it: the unit stays silent until it receives a version request (tested on the AMT8).
-// So a version request follows, like the macOS driver, which sends one to each unit when it starts.
-// Its reply is ignored
-// SysEx: F0 00 20 31 64 0B 00 00 F7
+// So a version request to each unit of the chain follows, like the macOS driver, which sends one to
+// each unit when it starts. The replies are ignored
+// SysEx: F0 00 20 31 64 0B 00 [box] F7
 async function sendSetComputerMode() {
     if (!selectedOutputPort) {
         logInfo('Cannot send Set Computer Mode - no MIDI output selected');
@@ -1308,9 +1473,13 @@ async function sendSetComputerMode() {
     logDebug('sent', SET_COMPUTER_MODE_MSG);
     selectedOutputPort.send(SET_COMPUTER_MODE_MSG);
 
-    logInfo('Sending version request to re-enable replies from the unit');
-    logDebug('sent', VERSION_REQUEST_MSG);
-    selectedOutputPort.send(VERSION_REQUEST_MSG);
+    const boxes = chainUnits.length > 0 ? chainUnits.map(unit => unit.box) : [0];
+    boxes.forEach(box => {
+        const msg = versionRequestMsg(box);
+        logInfo(`Sending version request to box ${box} to re-enable its replies`);
+        logDebug('sent', msg);
+        selectedOutputPort.send(msg);
+    });
 
     operatingMode = 'computer';
     updateOperatingModeButtons();
@@ -1357,17 +1526,17 @@ const MESSAGE_FILTER_ADDRESSES = {
     patch: [0x02, 0x00]
 };
 
-// Check if a message is a config block response for the given block address
-// Expected pattern: F0 00 20 31 64 79 00 00 [block-hi] [block-lo] [count-1] [2 bytes per address from block...] F7
+// Check if a message is a config block response from the given box for the given block address
+// Expected pattern: F0 00 20 31 64 79 00 [box] [block-hi] [block-lo] [count-1] [2 bytes per address from block...] F7
 // count-1 is 3F (64 addresses) for the computer and patch mode blocks
-function isConfigBlockResponse(data, block, minLength, countMinusOne = 0x3F) {
-    const header = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x79, 0x00, 0x00, block[0], block[1], countMinusOne];
+function isConfigBlockResponse(data, block, minLength, countMinusOne, box) {
+    const header = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x79, 0x00, null, block[0], block[1], countMinusOne];
 
     if (data.length < minLength) return false;
     for (let i = 0; i < header.length; i++) {
-        if (data[i] !== header[i]) return false;
+        if (header[i] !== null && data[i] !== header[i]) return false;
     }
-    return data[data.length - 1] === 0xF7;
+    return isFromBox(data[7], box) && data[data.length - 1] === 0xF7;
 }
 
 // Address offset of a port's filter setting from the mode's base address
@@ -1376,7 +1545,7 @@ function messageFilterOffset(direction, port) {
 }
 
 // Send the filters of one port to the device
-// SysEx: F0 00 20 31 64 13 00 00 [addr-hi] [addr-lo] 00 [bitmap-hi] [bitmap-lo] F7
+// SysEx: F0 00 20 31 64 13 00 [box] [addr-hi] [addr-lo] 00 [bitmap-hi] [bitmap-lo] F7
 // The bitmap has one bit per filter type, in MESSAGE_FILTER_TYPES order (bit 0 = MTC ... bit 6 = Song Select),
 // split into two 4-bit nibbles like the routing data
 async function sendMessageFilter(mode, direction, port) {
@@ -1394,7 +1563,7 @@ async function sendMessageFilter(mode, direction, port) {
         }
     });
 
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, 0x00,
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, unitBoxByte(),
         base[0], base[1] + messageFilterOffset(direction, port), 0x00,
         (bitmap >> 4) & 0x0F, bitmap & 0x0F, 0xF7];
 
@@ -1427,8 +1596,8 @@ function updateMessageFiltersFromResponse(mode, data, block) {
     logInfo(`Updated message filters (${mode}) from device`);
 }
 
-// Request the computer mode config (message filters) from the Unitor8/AMT8
-// SysEx: F0 00 20 31 64 14 00 00 01 00 3F F7
+// Request the computer mode config (message filters) from the Unitor8/AMT8 being edited
+// SysEx: F0 00 20 31 64 14 00 [box] 01 00 3F F7
 async function requestComputerModeConfig() {
     if (!selectedOutputPort || !selectedInputPort) {
         logInfo('Cannot request computer mode config - no MIDI ports selected');
@@ -1437,14 +1606,15 @@ async function requestComputerModeConfig() {
 
     if (!messageFilters.computer) return;
 
+    const unit = detectedDeviceInfo;
     const block = MESSAGE_FILTER_ADDRESSES.computer;
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x14, 0x00, 0x00, block[0], block[1], 0x3F, 0xF7];
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x14, 0x00, unitBoxByte(), block[0], block[1], 0x3F, 0xF7];
 
     // Make sure both ports are open before we send/expect a response
     await ensurePortOpen(selectedOutputPort, 'Output');
     await ensurePortOpen(selectedInputPort, 'Input');
 
-    logInfo('Requesting computer mode config');
+    logInfo(`Requesting computer mode config from box ${unit.box}`);
     logDebug('sent', msg);
 
     // Until the reply arrives the switches may not match the unit
@@ -1454,11 +1624,14 @@ async function requestComputerModeConfig() {
     const computerModeHandler = (event) => {
         const data = Array.from(event.data);
         // Filters cover 16 addresses of 2 bytes each after the 11 byte header
-        if (isConfigBlockResponse(data, block, 11 + NUM_FILTER_PORTS * 2 * 2 + 1)) {
-            updateMessageFiltersFromResponse('computer', data, block);
-
+        if (isConfigBlockResponse(data, block, 11 + NUM_FILTER_PORTS * 2 * 2 + 1, 0x3F, unit.box)) {
             // Remove this handler after receiving response
             removeMessageListener(computerModeHandler);
+
+            // Another unit was selected while waiting: its own request updates the filters
+            if (unit !== detectedDeviceInfo) return;
+
+            updateMessageFiltersFromResponse('computer', data, block);
         }
     };
 
@@ -1572,7 +1745,7 @@ function parseActivePatch(data) {
 }
 
 // Store the active patch, used when the unit enters patch mode (it stays in computer mode)
-// SysEx: F0 00 20 31 64 13 00 00 [addr-hi] [addr-lo] 00 [value-hi] [value-lo] F7
+// SysEx: F0 00 20 31 64 13 00 [box] [addr-hi] [addr-lo] 00 [value-hi] [value-lo] F7
 // (value = (patch-1) << 3, split into two 4-bit nibbles)
 // Patch Select (0x10) is not used: addressed to box 00 it has no effect in computer mode,
 // and addressed to all boxes (7F) it also switches the unit to patch mode
@@ -1589,7 +1762,7 @@ async function sendActivePatch(patchNumber) {
     await ensurePortOpen(selectedOutputPort, 'Output');
 
     const value = (patchNumber - 1) << 3;
-    const storeMsg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, 0x00,
+    const storeMsg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, unitBoxByte(),
         activePatch[0], activePatch[1], 0x00, (value >> 4) & 0x0F, value & 0x0F, 0xF7];
 
     logInfo(`Storing patch ${patchNumber} as active patch`);
@@ -1598,14 +1771,14 @@ async function sendActivePatch(patchNumber) {
 }
 
 // Parse the patch change config response
-// Expected pattern: F0 00 20 31 64 79 00 00 [block-hi] [block-lo] 3F [2 bytes per address from block...] F7
+// Expected pattern: F0 00 20 31 64 79 00 [box] [block-hi] [block-lo] 3F [2 bytes per address from block...] F7
 // The patch change setting is [flags] [channel-1]
 // flags: bit 3 (0x08) = enabled, bit 0 (MT4) or bits 0-2 (Unitor8/AMT8) = input port - 1
-function parsePatchChangeResponse(data) {
-    const { block, param, inputMask } = PATCH_CHANGE_ADDRESSES[detectedDeviceInfo.deviceType];
+function parsePatchChangeResponse(data, unit) {
+    const { block, param, inputMask } = PATCH_CHANGE_ADDRESSES[unit.deviceType];
     const offset = 11 + (param[1] - block[1]) * 2;
 
-    if (!isConfigBlockResponse(data, block, offset + 3)) return null;
+    if (!isConfigBlockResponse(data, block, offset + 3, 0x3F, unit.box)) return null;
 
     const flags = data[offset];
     const channel = data[offset + 1];
@@ -1617,8 +1790,8 @@ function parsePatchChangeResponse(data) {
     };
 }
 
-// Request the patch mode config (patch change and, on the Unitor8/AMT8, message filters) from the device
-// SysEx: F0 00 20 31 64 14 00 00 [block-hi] [block-lo] 3F F7
+// Request the patch mode config (patch change and, on the Unitor8/AMT8, message filters) from the unit being edited
+// SysEx: F0 00 20 31 64 14 00 [box] [block-hi] [block-lo] 3F F7
 // (04 40 for the MT4, 02 00 for the Unitor8/AMT8)
 async function requestPatchModeConfig() {
     if (!selectedOutputPort || !selectedInputPort) {
@@ -1626,14 +1799,15 @@ async function requestPatchModeConfig() {
         return;
     }
 
-    const { block } = PATCH_CHANGE_ADDRESSES[detectedDeviceInfo.deviceType];
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x14, 0x00, 0x00, block[0], block[1], 0x3F, 0xF7];
+    const unit = detectedDeviceInfo;
+    const { block } = PATCH_CHANGE_ADDRESSES[unit.deviceType];
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x14, 0x00, unitBoxByte(), block[0], block[1], 0x3F, 0xF7];
 
     // Make sure both ports are open before we send/expect a response
     await ensurePortOpen(selectedOutputPort, 'Output');
     await ensurePortOpen(selectedInputPort, 'Input');
 
-    logInfo('Requesting patch mode config');
+    logInfo(`Requesting patch mode config from box ${unit.box}`);
     logDebug('sent', msg);
 
     // Until the reply arrives the controls may not match the unit
@@ -1644,8 +1818,14 @@ async function requestPatchModeConfig() {
     // Set up listener for patch change config response
     const patchModeHandler = (event) => {
         const data = Array.from(event.data);
-        const response = parsePatchChangeResponse(data);
+        const response = parsePatchChangeResponse(data, unit);
         if (response) {
+            // Remove this handler after receiving response
+            removeMessageListener(patchModeHandler);
+
+            // Another unit was selected while waiting: its own request updates the controls
+            if (unit !== detectedDeviceInfo) return;
+
             logInfo(`Received patch change config: ${response.enabled ? 'enabled' : 'disabled'}, input ${response.inputPort}, channel ${response.midiChannel}`);
 
             patchChange = response;
@@ -1663,9 +1843,6 @@ async function requestPatchModeConfig() {
             if (messageFilters.patch) {
                 updateMessageFiltersFromResponse('patch', data, block);
             }
-
-            // Remove this handler after receiving response
-            removeMessageListener(patchModeHandler);
         }
     };
 
@@ -1682,7 +1859,7 @@ async function requestPatchModeConfig() {
 }
 
 // Send the patch change config to the device
-// SysEx: F0 00 20 31 64 13 00 00 [param-hi] [param-lo] 00 [flags] [channel-1] F7
+// SysEx: F0 00 20 31 64 13 00 [box] [param-hi] [param-lo] 00 [flags] [channel-1] F7
 // (04 41 for the MT4, 02 11 for the Unitor8/AMT8)
 // flags: bit 3 (0x08) = enabled, bit 0 (MT4) or bits 0-2 (Unitor8/AMT8) = input port - 1
 async function sendPatchChange() {
@@ -1693,7 +1870,7 @@ async function sendPatchChange() {
 
     const { param, inputMask } = PATCH_CHANGE_ADDRESSES[detectedDeviceInfo.deviceType];
     const flags = (patchChange.enabled ? 0x08 : 0x00) | ((patchChange.inputPort - 1) & inputMask);
-    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, 0x00, param[0], param[1], 0x00,
+    const msg = [0xF0, 0x00, 0x20, 0x31, 0x64, 0x13, 0x00, unitBoxByte(), param[0], param[1], 0x00,
         flags, patchChange.midiChannel - 1, 0xF7];
 
     // Make sure the output port is open before sending

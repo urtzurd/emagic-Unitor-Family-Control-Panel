@@ -80,6 +80,12 @@
             <button class="tab" data-tab="computer">Computer</button>
             <button class="tab" data-tab="patch">Patch</button>
             <button class="tab" data-tab="global">Global</button>
+            <!-- Shown when several units are chained: the unit edited by every tab -->
+            <div class="unit-select" id="unitSelectWrapper" hidden>
+                <label for="unitSelect">Unit</label>
+                <select id="unitSelect"
+                    title="Chained unit edited by the Patches, Computer, Patch and Global tabs. The operating mode applies to every unit."></select>
+            </div>
         </div>
 
         <div class="tab-pane-wrapper">

@@ -4,7 +4,14 @@
 
 :root {
     --accent: #667eea;
-    --accent-gradient: linear-gradient(135deg, #667eea 0%, #c0c0c0 100%);
+    --accent-gradient: linear-gradient(135deg, #667eea 0%, #ffffff 100%);
+    /* Buttons, tabs, section titles, ticked checkboxes and slider thumbs: blue to a darker blue, like the green success gradient */
+    --accent-strong-gradient: linear-gradient(135deg, #667eea 0%, #5a67d8 100%);
+    /* Glossy 3D highlight of the buttons (iOS 6 style), layered over their colour gradient:
+       a light sheen on the top half, a white line along the top edge and a faint dark line along the bottom */
+    --button-gloss: linear-gradient(to bottom, rgba(255, 255, 255, 0.35) 0%, rgba(255, 255, 255, 0.12) 50%,
+        rgba(255, 255, 255, 0) 50%, rgba(255, 255, 255, 0) 100%);
+    --button-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.5), inset 0 -1px 0 rgba(0, 0, 0, 0.15);
     --accent-shadow: rgba(102, 126, 234, 0.4);
     --accent-shadow-pressed: rgba(102, 126, 234, 0.3);
     --success-gradient: linear-gradient(135deg, #48bb78 0%, #38a169 100%);
@@ -98,7 +105,7 @@ label {
 }
 
 .section-title {
-    background: var(--accent-gradient);
+    background: var(--accent-strong-gradient);
     border-radius: 4px;
     padding: 6px 8px;
     margin-bottom: var(--title-spacing);
@@ -113,7 +120,9 @@ label {
    ========================================================================== */
 
 button {
-    background: var(--accent-gradient);
+    background: var(--button-gloss), var(--accent-strong-gradient);
+    box-shadow: var(--button-highlight);
+    text-shadow: 0 -1px 0 rgba(0, 0, 0, 0.25);
     color: white;
     border: none;
     padding: 14px 28px;
@@ -130,11 +139,11 @@ button span {
 }
 
 button:hover:not(:disabled) {
-    box-shadow: 0 8px 20px var(--accent-shadow);
+    box-shadow: var(--button-highlight), 0 8px 20px var(--accent-shadow);
 }
 
 button:active:not(:disabled) {
-    box-shadow: 0 2px 6px var(--accent-shadow-pressed);
+    box-shadow: var(--button-highlight), 0 2px 6px var(--accent-shadow-pressed);
     transform: translate(2px, 2px);
 }
 
@@ -151,18 +160,19 @@ button.button-disabled {
 /* Green buttons: confirming actions (Next, Send to Device) and the selected operating mode */
 .button-success,
 .mode-switch .mode-button.active {
-    background: var(--success-gradient);
+    background: var(--button-gloss), var(--success-gradient);
     color: white;
+    text-shadow: 0 -1px 0 rgba(0, 0, 0, 0.25);
 }
 
 .button-success:hover:not(:disabled),
 .mode-switch .mode-button.active:hover:not(:disabled) {
-    box-shadow: 0 8px 20px var(--success-shadow);
+    box-shadow: var(--button-highlight), 0 8px 20px var(--success-shadow);
 }
 
 .button-success:active:not(:disabled),
 .mode-switch .mode-button.active:active:not(:disabled) {
-    box-shadow: 0 4px 10px var(--success-shadow-pressed);
+    box-shadow: var(--button-highlight), 0 4px 10px var(--success-shadow-pressed);
 }
 
 /* ==========================================================================
@@ -209,7 +219,8 @@ select:focus {
 
 .matrix-checkbox:checked,
 .filter-checkbox:checked {
-    background: var(--accent-gradient);
+    background: var(--button-gloss), var(--accent-strong-gradient);
+    box-shadow: var(--button-highlight);
     border-color: var(--accent);
 }
 
@@ -268,10 +279,13 @@ select:focus {
     font-weight: 600;
     color: var(--text-subtle);
     transition: background 0.2s, color 0.2s;
+    /* Tabs are buttons, but stay flat without the button highlight */
+    box-shadow: none;
+    text-shadow: none;
 }
 
 .tab.active {
-    background: var(--accent-gradient);
+    background: var(--accent-strong-gradient);
     color: white;
 }
 
@@ -281,6 +295,29 @@ select:focus {
 
 .tab:disabled {
     opacity: 0.5;
+}
+
+/* Chained unit selector, at the end of the tab bar */
+.unit-select {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 4px;
+}
+
+.unit-select[hidden] {
+    display: none;
+}
+
+.unit-select label {
+    margin-bottom: 0;
+}
+
+.unit-select select {
+    width: auto;
+    padding: 6px 12px;
+    font-size: 14px;
 }
 
 .tab-pane-wrapper {
@@ -552,6 +589,9 @@ select:focus {
     width: auto;
     background: var(--surface-muted);
     color: var(--text-muted);
+    /* The mode that isn't selected stays flat */
+    box-shadow: none;
+    text-shadow: none;
 }
 
 /* Shown in Patch Mode. Hidden with visibility so it keeps its space and the tab size doesn't change */
@@ -590,20 +630,20 @@ select:focus {
     width: var(--slider-thumb-size);
     height: var(--slider-thumb-size);
     border-radius: 50%;
-    background: var(--accent-gradient);
+    background: var(--button-gloss), var(--accent-strong-gradient);
     cursor: pointer;
     border: 2px solid white;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--button-highlight), 0 2px 6px rgba(0, 0, 0, 0.3);
 }
 
 .brightness-slider::-moz-range-thumb {
     width: var(--slider-thumb-size);
     height: var(--slider-thumb-size);
     border-radius: 50%;
-    background: var(--accent-gradient);
+    background: var(--button-gloss), var(--accent-strong-gradient);
     cursor: pointer;
     border: 2px solid white;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--button-highlight), 0 2px 6px rgba(0, 0, 0, 0.3);
 }
 
 .slider-value {
